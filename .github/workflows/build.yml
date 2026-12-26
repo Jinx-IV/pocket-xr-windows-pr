@@ -1,7 +1,7 @@
 name: Build
 
 # Builds the Windows download from this source on GitHub's own machine: the checks, Moonlight's stream core, then the
-# same zip scripts/make-release.sh makes on a PC. It publishes nothing and signs nothing.
+# same zip scripts/make-release.sh makes on a PC. It publishes nothing, and what it uploads is not signed.
 on:
   push:
     branches: [main]
@@ -54,6 +54,26 @@ jobs:
           "Product: $($info.ProductName), version: $($info.ProductVersion)"
           if ($info.ProductName -ne 'Pocket XR') { throw 'The product name is not Pocket XR' }
           if (-not $info.ProductVersion.StartsWith($version)) { throw "The product version is not $version" }
+
+      # Tries scripts/sign.ps1 on copies, with a certificate made here and thrown away with the machine.
+      - name: The signing script works
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content VERSION -Raw).Trim()
+          $copy = Join-Path $env:RUNNER_TEMP 'signing'
+          New-Item -ItemType Directory $copy | Out-Null
+          Copy-Item "dist/PocketXR-Windows-$version/PocketXR.exe", "dist/PocketXR-Windows-$version/moonlight-pxr.dll" $copy
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Open Source Developer Build Test' `
+              -CertStoreLocation Cert:\CurrentUser\My -KeyLength 3072 -HashAlgorithm SHA256
+          $cer = Join-Path $env:RUNNER_TEMP 'test.cer'
+          Export-Certificate -Cert $cert -FilePath $cer | Out-Null
+          Import-Certificate $cer -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+          ./scripts/sign.ps1 -Folder $copy
+          $app = Start-Process "$copy\PocketXR.exe" -PassThru
+          Start-Sleep -Seconds 10
+          "The signed app started: $(-not $app.HasExited)"
+          if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force }
 
       - uses: actions/upload-artifact@v4
         with:
