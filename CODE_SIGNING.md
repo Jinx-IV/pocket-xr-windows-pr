@@ -1,15 +1,13 @@
 # Code signing policy
 
-**Status: Pocket XR for Windows is not signed yet.** We are asking [SignPath Foundation](https://signpath.org) to sign it.
-If they accept, this applies to every signed release:
-
-Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
-[SignPath Foundation](https://signpath.org).
+**Status: Pocket XR for Windows is not signed yet.** We plan to sign it with an open source code signing certificate from
+[Certum](https://www.certum.eu), issued to Mike Haye. This applies to every release once it is signed.
 
 ## What is signed
 
-Only Pocket XR's own files, built from this repository by [the Build workflow](.github/workflows/build.yml) on GitHub's
-machines. Files made by others are listed in `THIRD-PARTY.txt` in the download and keep their own signatures, if any.
+Only Pocket XR's own files, `PocketXR.exe` and `moonlight-pxr.dll`, built from this repository with
+`scripts/make-release.sh`. Mike signs them on his own PC with `scripts/sign.ps1`, and the private key stays with Certum.
+Files made by others are listed in `THIRD-PARTY.txt` in the download and keep their own signatures, if any.
 
 ## Who does what
 

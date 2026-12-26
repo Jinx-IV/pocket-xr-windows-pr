@@ -1,6 +1,7 @@
 #!/bin/bash
 # Builds Pocket XR for Windows' download: one self-contained PocketXR.exe (no .NET to install), a short read-me and the
 # licence, zipped as dist/PocketXR-Windows-<version>.zip. Runs the checks first and stops if any fails.
+# SIGN=1 also signs Pocket XR's own files before zipping, with scripts/sign.ps1 (connect SimplySign Desktop first).
 # Publishes nothing.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -42,14 +43,21 @@ cp LICENSE "dist/$NAME/LICENSE.txt"
     echo "- Concentus (Opus in C#), BSD licence: https://github.com/lostromb/concentus"
     echo "- NAudio, MIT licence: https://github.com/naudio/NAudio"
 } > "dist/$NAME/THIRD-PARTY.txt"
+if [ "${SIGN:-}" = 1 ]; then
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/sign.ps1 -Folder "dist/$NAME"
+    OPEN_NOTE="If Windows says \"Windows protected your PC\", choose More info, check that
+   the publisher is Open Source Developer, then choose Run anyway."
+else
+    OPEN_NOTE="It is not signed: if Windows says \"Windows protected your PC\", choose More info, then
+   Run anyway."
+fi
 cat > "dist/$NAME/READ ME.txt" <<EOF
 Pocket XR for Windows $VERSION
 
 Your PC's apps on your XR glasses, as screens floating in front of you that stay put as you turn your head.
 
 1. Plug your glasses into a USB-C port that carries video.
-2. Open PocketXR.exe. It is not signed yet: if Windows says "Windows protected your PC", choose More info, then
-   Run anyway.
+2. Open PocketXR.exe. $OPEN_NOTE
 3. A short tour opens the first time. Pocket XR lives in the notification area by the clock, under a pair of glasses.
 
 Floating screens need Parsec's free Virtual Display Driver: the control panel shows how to get it ("How to add
