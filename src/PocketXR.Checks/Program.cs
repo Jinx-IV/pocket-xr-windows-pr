@@ -25,6 +25,7 @@ PcScreenOffChecks.Run();
 GlassesOffDesktopChecks.Run();
 WindowDepthChecks.Run();
 BreakChecks.Run();
+TouchInjectionChecks.Run();
 
 Console.WriteLine(Check.Failures == 0
     ? $"core checks: all {Check.Checks} passed"

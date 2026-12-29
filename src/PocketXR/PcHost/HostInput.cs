@@ -15,7 +15,7 @@ namespace PocketXR.PcHost;
 internal static class HostInput
 {
     private const uint KeyDown = 0x03, KeyUp = 0x04, AbsMove = 0x05, RelMove = 0x07, ButtonDown = 0x08, ButtonUp = 0x09,
-        Scroll = 0x0A, Text = 0x17, HScroll = 0x55000001;
+        Scroll = 0x0A, Text = 0x17, HScroll = 0x55000001, Touch = TouchInjectionState.Magic;
 
     /// <summary>Where the streamed display sits on the desktop, in pixels.</summary>
     public static volatile Rect Area = new(0, 0, 1920, 1080);
@@ -29,8 +29,9 @@ internal static class HostInput
     {
         while (data.Length >= 8)
         {
-            int size = (int)BinaryPrimitives.ReadUInt32BigEndian(data); // excluding this field
-            if (size < 4 || 4 + size > data.Length) return;
+            uint usize = BinaryPrimitives.ReadUInt32BigEndian(data); // excluding this field
+            if (usize < 4 || usize > (uint)(data.Length - 4)) return;
+            int size = (int)usize;
             uint type = BinaryPrimitives.ReadUInt32LittleEndian(data[4..]);
             var p = data.Slice(8, size - 4);
             try { One(type, p); }
@@ -64,6 +65,9 @@ internal static class HostInput
                 break;
             case HScroll when p.Length >= 2:
                 Mouse(0, 0, BinaryPrimitives.ReadInt16BigEndian(p), MouseHWheel);
+                break;
+            case Touch when p.Length >= TouchInjectionState.PacketLength:
+                HandleTouch(p);
                 break;
             case KeyDown when p.Length >= 4:
             case KeyUp when p.Length >= 4:
@@ -214,6 +218,178 @@ internal static class HostInput
     [StructLayout(LayoutKind.Sequential)]
     private struct INPUT { public uint type; public InputUnion u; }
 
+    private static readonly object TouchLock = new();
+    private static readonly TouchInjectionState TouchState = new();
+    private static bool touchInitialized;
+    private static long lastTouchInitFailTicks;
+    private static int touchLogged;
+
+    public static bool HasTouch
+    {
+        get { lock (TouchLock) return touchInitialized; }
+    }
+
+    /// <summary>Initializes Windows touch injection (zero external drivers on Windows 10/11); retries after transient failures.</summary>
+    public static bool EnsureTouchInitialized()
+    {
+        lock (TouchLock)
+        {
+            if (touchInitialized) return true;
+            if (logOnly)
+            {
+                touchInitialized = true;
+                return true;
+            }
+            long now = Environment.TickCount64;
+            if (lastTouchInitFailTicks != 0 && now - lastTouchInitFailTicks < 5000) return false;
+            int expectedSize = IntPtr.Size == 8 ? 144 : 136;
+            int size = Marshal.SizeOf<POINTER_TOUCH_INFO>();
+            if (size != expectedSize)
+            {
+                lastTouchInitFailTicks = now;
+                Log.P($"host: touch disabled (unexpected POINTER_TOUCH_INFO size {size}, expected {expectedSize})");
+                return false;
+            }
+            try
+            {
+                touchInitialized = InitializeTouchInjection(TouchInjectionState.MaxContacts, TouchFeedbackNone);
+                if (touchInitialized)
+                    Log.P("host: Win32 touch injection ready (up to 10 contacts)");
+                else
+                {
+                    lastTouchInitFailTicks = now;
+                    Log.P($"host: Win32 touch injection unavailable (err {Marshal.GetLastWin32Error()})");
+                }
+            }
+            catch (Exception e)
+            {
+                touchInitialized = false;
+                lastTouchInitFailTicks = now;
+                Log.P($"host: Win32 touch injection failed: {e.Message}");
+            }
+            return touchInitialized;
+        }
+    }
+
+    private static void HandleTouch(ReadOnlySpan<byte> p)
+    {
+        if (!TouchInjectionState.TryParse(p, out var pkt)) return;
+        var a = Area;
+        lock (TouchLock)
+        {
+            if (!touchInitialized) return;
+            var frames = TouchState.Apply(pkt, a.X, a.Y, a.W, a.H);
+            if (frames.Length > 0) InjectFramesLocked(frames, a);
+        }
+    }
+
+    /// <summary>Cancels every active synthetic touch contact so Windows never keeps a stuck finger on disconnect.</summary>
+    public static void ReleaseAllTouches()
+    {
+        var a = Area;
+        lock (TouchLock)
+        {
+            if (!touchInitialized) { TouchState.Clear(); return; }
+            var frames = TouchState.ReleaseAll();
+            if (frames.Length > 0) InjectFramesLocked(frames, a);
+        }
+    }
+
+    private static void InjectFramesLocked(TouchInjectionState.ContactFrame[] frames, Rect a)
+    {
+        Sent += frames.Length;
+        if (logOnly)
+        {
+            if (Sent <= 3 || Sent % 500 == 0)
+                Log.P($"host: touch {Sent}: {frames.Length} contact(s), first id={frames[0].WinPointerId} at {frames[0].PixelX},{frames[0].PixelY} flags=0x{frames[0].Flags:x}");
+            return;
+        }
+        int maxX = a.X + Math.Max(0, a.W - 1);
+        int maxY = a.Y + Math.Max(0, a.H - 1);
+        var contacts = new POINTER_TOUCH_INFO[frames.Length];
+        for (int i = 0; i < frames.Length; i++)
+        {
+            var f = frames[i];
+            contacts[i] = new POINTER_TOUCH_INFO
+            {
+                pointerInfo = new POINTER_INFO
+                {
+                    pointerType = PointerTypeTouch,
+                    pointerId = f.WinPointerId,
+                    pointerFlags = f.Flags,
+                    ptPixelLocation = new POINT { X = f.PixelX, Y = f.PixelY },
+                },
+                touchFlags = 0,
+                touchMask = TouchMaskContactArea | TouchMaskOrientation | TouchMaskPressure,
+                rcContact = new RECT
+                {
+                    Left = Math.Clamp(f.PixelX - f.RadiusPx, a.X, maxX),
+                    Top = Math.Clamp(f.PixelY - f.RadiusPx, a.Y, maxY),
+                    Right = Math.Clamp(f.PixelX + f.RadiusPx, a.X, maxX),
+                    Bottom = Math.Clamp(f.PixelY + f.RadiusPx, a.Y, maxY),
+                },
+                orientation = f.Orientation,
+                pressure = f.Pressure,
+            };
+        }
+        if (!InjectTouchInput((uint)contacts.Length, contacts))
+        {
+            int err = Marshal.GetLastWin32Error();
+            if (touchLogged++ < 5)
+                Log.P($"host: touch injection refused by Windows ({err}): an administrator's window in front or session isolated?");
+            if (err == ErrorInvalidParameter || err == ErrorNotReady)
+            {
+                TouchState.Clear();
+            }
+        }
+    }
+
+    private const uint PointerTypeTouch = 0x00000002;
+    private const uint TouchFeedbackNone = 0x00000003;
+    private const uint TouchMaskContactArea = 0x00000001;
+    private const uint TouchMaskOrientation = 0x00000002;
+    private const uint TouchMaskPressure = 0x00000004;
+    private const int ErrorInvalidParameter = 87;
+    private const int ErrorNotReady = 21;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINTER_INFO
+    {
+        public uint pointerType;
+        public uint pointerId;
+        public uint frameId;
+        public uint pointerFlags;
+        public IntPtr sourceDevice;
+        public IntPtr hwndTarget;
+        public POINT ptPixelLocation;
+        public POINT ptHimetricLocation;
+        public POINT ptPixelLocationRaw;
+        public POINT ptHimetricLocationRaw;
+        public uint dwTime;
+        public uint historyCount;
+        public int InputData;
+        public uint dwKeyStates;
+        public ulong PerformanceCount;
+        public int ButtonChangeType;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINTER_TOUCH_INFO
+    {
+        public POINTER_INFO pointerInfo;
+        public uint touchFlags;
+        public uint touchMask;
+        public RECT rcContact;
+        public RECT rcContactRaw;
+        public uint orientation;
+        public uint pressure;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool InitializeTouchInjection(uint maxCount, uint dwMode);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool InjectTouchInput(uint count, [In] POINTER_TOUCH_INFO[] contacts);
     [DllImport("user32.dll", SetLastError = true)] private static extern unsafe uint SendInput(uint n, INPUT* inputs, int size);
     [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")] private static extern uint MapVirtualKeyW(uint code, uint mapType);

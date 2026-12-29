@@ -234,6 +234,7 @@ internal sealed class HostServer : IDisposable
         s.Audio?.Dispose();
         s.Video?.Dispose();
         s.Control?.Dispose();
+        HostInput.ReleaseAllTouches();
         s.Screen?.Dispose();
         s.Screen = null;
         s.Audio = null;
@@ -255,14 +256,9 @@ internal sealed class HostServer : IDisposable
             case "OPTIONS":
                 return (options, "", 200);
             case "DESCRIBE":
-                // H.264 only (no "sprop-parameter-sets=AAAAAU", no AV1 line), control encryption V2, no video encryption.
                 // Control encryption V2 and audio encryption offered (1 | 4), as Sunshine; video unencrypted. HEVC and AV1
                 // offered when this PC encodes them (the client takes AV1, then HEVC, then H.264).
-                string sdp = (HasHevc ? "sprop-parameter-sets=AAAAAU\n" : "") + (HasAv1 ? "a=rtpmap:98 AV1/90000\n" : "") +
-                    "a=x-ss-general.featureFlags:0\n" +
-                    "a=x-ss-general.encryptionSupported:5\n" +
-                    "a=x-ss-general.encryptionRequested:1\n";
-                return (options, sdp, 200);
+                return (options, DescribeSdp(), 200);
             case "SETUP":
                 if (s == null) return (options, "", 404);
                 var t = Regex.Match(target, @"streamid=(\w+)");
@@ -284,6 +280,16 @@ internal sealed class HostServer : IDisposable
                 return (options, "", Begin(s) ? 200 : 503);
         }
         return (options, "", 404);
+    }
+
+    private string DescribeSdp()
+    {
+        int ff = HostInput.EnsureTouchInitialized() ? 1 : 0;
+        return (HasHevc ? "sprop-parameter-sets=AAAAAU\n" : "") +
+               (HasAv1 ? "a=rtpmap:98 AV1/90000\n" : "") +
+               $"a=x-ss-general.featureFlags:{ff}\n" +
+               "a=x-ss-general.encryptionSupported:5\n" +
+               "a=x-ss-general.encryptionRequested:1\n";
     }
 
     private static int? Sdp(string body, string key)
